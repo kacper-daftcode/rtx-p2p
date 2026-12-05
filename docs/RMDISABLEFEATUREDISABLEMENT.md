@@ -180,9 +180,14 @@ Result:
     -> P2P is live on first use
 ```
 
-The additional force keys (`RMForceP2PType`, `RMPcieP2PType`, `ForceP2P`) only
-skip detection steps that already succeed on this path; they are belt-and-
-suspenders, not prerequisites.
+The additional force keys (`RMForceP2PType=1`, `RMPcieP2PType=1`, `ForceP2P=0x11`)
+were not required on the original RTX 5090 / driver `590.48.01` test host, but
+community testing has shown they **are** required on driver `595.x+` and
+non-whitelisted / dual-socket chipsets that report `CNS` ([Issue #6](https://github.com/kacper-daftcode/rtx-p2p/issues/6)),
+and `RMForceStaticBar1=1` is additionally needed on `GB206` (RTX 5060 Ti) and
+some `GB203` (RTX 5080) systems that report `GNS` ([PR #2](https://github.com/kacper-daftcode/rtx-p2p/pull/2)).
+See [`docs/REGISTRY_KEYS.md`](REGISTRY_KEYS.md) and [`docs/RTX5060.md`](RTX5060.md)
+for details.
 
 ---
 

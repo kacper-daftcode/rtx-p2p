@@ -1,32 +1,43 @@
 # NVIDIA registry keys relevant to PCIe P2P
 
 Reference table of `NVreg_RegistryDwords` entries that interact with P2P
-setup, BAR1 sizing, copy engines and peer-memory handling on Blackwell.
-Only the first two are required for P2P on GeForce; the rest are included
-for context and future experiments.
+setup, BAR1 sizing, copy engines, and peer-memory handling on Blackwell.
 
 ---
 
-## Required for P2P
+## Core keys (required across profiles)
 
 | Key | Config offset | Effect |
 |---|---|---|
 | `RMDisableFeatureDisablement=1` | `0x53ca` | Bypasses the GSP feature-gate (`FUN_01418060`) and nine firmware `ebreak` crash guards, including the peer-mapping path and HSHUB MMIO writes. Undocumented, firmware-only. |
-| `EnableResizableBar=1`          | — | Resizes BAR1 from 256 MB to full VRAM. BAR1 is the P2P data aperture. |
+| `EnableResizableBar=1`          | — | Resizes BAR1 from 256 MiB to full VRAM when UEFI Resizable BAR is enabled. Note: on 595.99.02 with the force profile, 256 MiB small-BAR1 windowing also achieved full P2P bandwidth even with UEFI ReBAR disabled ([Issue #6](https://github.com/kacper-daftcode/rtx-p2p/issues/6)). |
 
 ---
 
-## Redundant but commonly cited
+## Force-path keys (required on 595.x+, `CNS` topologies, and GB206/GB203 `GNS`)
 
-Forcing-paths that the driver already takes once the two required keys are
-set.  No harm in adding them; not required.
+On the original RTX 5090 / GB202 + driver `590.48.01` test host (whitelisted
+topology), the two core keys above were sufficient on their own. Community
+testing has shown that the following force keys are **required** in three
+common scenarios:
+
+1. **Driver 595.x+ / non-whitelisted chipsets / dual-socket (`CNS`):**
+   On 8× RTX 5090 running driver `595.99.02` across `NODE` and `SYS` links
+   (no PCIe switches), the 2-key drop-in reported `CNS` for all 56 pairs;
+   adding `RMForceP2PType=1;RMPcieP2PType=1;ForceP2P=0x11` enabled all 56
+   pairs (`OK`, ~112.5 GB/s D2D) ([Issue #6](https://github.com/kacper-daftcode/rtx-p2p/issues/6)).
+2. **RTX 5060 Ti / GB206 (`GNS`) and RTX 5080 / GB203 (`CNS`/`GNS`):**
+   Adding `RMForceStaticBar1=1` alongside the three force keys bypasses the
+   cached `GPU_NOT_SUPPORTED` status and prevents fallback to the legacy
+   `GM200` mailbox path ([PR #2](https://github.com/kacper-daftcode/rtx-p2p/pull/2), [`docs/RTX5060.md`](RTX5060.md)).
 
 | Key | Effect |
 |---|---|
-| `RMForceP2PType=1` | Force PCIe P2P path (skip NVLink / C2C detection). |
-| `RMPcieP2PType=1`  | Force BAR1-mailbox PCIe P2P mode. |
-| `ForceP2P=0x11`    | Force-set P2P read (bit 0) and write (bit 4) enables. |
-| `RMBar1ApertureSizeMB=32768` | Redundant when `EnableResizableBar=1` is set; explicit BAR1 aperture size. |
+| `RMForceP2PType=1` | Pin P2P transport selection to PCIe (`NV_REG_STR_RM_FORCE_P2P_TYPE_PCIE`, skip NVLink / C2C selection). |
+| `RMPcieP2PType=1`  | Select PCIe **BAR1** P2P (`P2P_CONNECTIVITY_PCIE_BAR1`), avoiding legacy mailbox P2P (`2`). |
+| `ForceP2P=0x11`    | Force P2P read (`0x01`) and write (`0x10`) capability recognition, overriding `CNS` / `GNS` denials. |
+| `RMForceStaticBar1=1` | Force static BAR1 peer mapping (`kbusCreateP2PMappingForBar1P2P_GH100`), avoiding mailbox fallback. Consumes BAR1 address space; boot headless on affected SKUs. |
+| `RMBar1ApertureSizeMB=32768` | Explicit BAR1 aperture size (redundant when `EnableResizableBar=1` + UEFI ReBAR are active). |
 
 ---
 
@@ -67,16 +78,15 @@ block.
 
 `NVreg_RegistryDwords` takes a semicolon-separated list:
 
-```
+```conf
+# Profile 1: minimal (RTX 5090 / driver 590.x on whitelisted topology)
 options nvidia NVreg_RegistryDwords="RMDisableFeatureDisablement=1;EnableResizableBar=1"
-```
 
-Add further keys with another `;`.  For the speculative / test configurations
-you might try:
+# Profile 2: force PCIe BAR1 (driver 595.x+, CNS topologies, dual-socket, ReBAR off)
+options nvidia NVreg_RegistryDwords="RMDisableFeatureDisablement=1;EnableResizableBar=1;RMForceP2PType=1;RMPcieP2PType=1;ForceP2P=0x11"
 
-```
-# P2P + L2-peer-cache experiment (untested)
-options nvidia NVreg_RegistryDwords="RMDisableFeatureDisablement=1;EnableResizableBar=1;NvLinkPeerThroughL2=1;RmEnableLocalizedMemory=1;RmCeExposeAllLce=1"
+# Profile 3: experimental static BAR1 (RTX 5060 Ti / GB206, RTX 5080 headless)
+options nvidia NVreg_RegistryDwords="RMDisableFeatureDisablement=1;EnableResizableBar=1;ForceP2P=0x11;RMPcieP2PType=1;RMForceP2PType=1;RMForceStaticBar1=1"
 ```
 
 Values may be written as decimal or hex (`0x11`, `42`, `1`).  The firmware
@@ -87,13 +97,14 @@ via a `snez` instruction before storing it.
 
 ## Verification
 
-After reloading the driver:
+After reloading the driver (or rebooting):
 
 ```bash
-cat /proc/driver/nvidia/params | grep -i Registry
-nvidia-smi -q | grep -A3 BAR1
+grep -iE 'Registry|ResizableBar' /proc/driver/nvidia/params
+nvidia-smi -q | grep -A3 'BAR1 Memory Usage'
 nvidia-smi topo -p2p r
+nvidia-smi topo -p2p w
 ```
 
-`scripts/verify-p2p.sh` wraps these checks and adds a `cudaDeviceCanAccessPeer`
-matrix via cupy.
+`scripts/verify-p2p.sh` wraps these checks and prints the `cudaDeviceCanAccessPeer`
+matrix using `cupy`, PyTorch, or `libcudart.so`.

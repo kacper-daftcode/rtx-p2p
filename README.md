@@ -1,141 +1,250 @@
 # rtx-p2p
 
-**Unlock PCIe peer-to-peer on GeForce RTX 5090 with a single undocumented GSP firmware registry key — stock NVIDIA driver, zero kernel patches.**
+**Unlock PCIe peer-to-peer DMA on consumer GeForce RTX 50-series (Blackwell) GPUs via GSP firmware registry keys — stock NVIDIA driver, zero kernel patches.**
 
 ---
 
-## What
+## Overview
 
-Two `modprobe` options that enable PCIe P2P DMA between consumer GeForce cards, replacing the community approach of patching `open-gpu-kernel-modules` (aikitoria / geohot fork):
+Instead of rebuilding patched `open-gpu-kernel-modules` forks on every kernel or driver update, `rtx-p2p` configures a single `/etc/modprobe.d/nvidia-p2p.conf` drop-in using an undocumented GSP firmware registry key (`RMDisableFeatureDisablement=1`) plus standard RM P2P keys when required by your driver version, chipset, or SKU.
 
-```
-options nvidia NVreg_RegistryDwords="RMDisableFeatureDisablement=1;EnableResizableBar=1"
-```
+- **Zero driver / kernel patches** — works with stock NVIDIA open-kernel or proprietary drivers
+- **Reversible** — remove one file in `/etc/modprobe.d/` to return to stock behavior
+- **Verified up to 8× RTX 5090** — ~112.5 GB/s D2D peer bandwidth vs ~21 GB/s host-staged (~5.4×)
 
-- No kernel module rebuild
-- Works with the stock NVIDIA driver
-- One `modprobe` drop-in + a driver reload
+## Quick Start
 
-## Why it works
+Choose the profile that matches your GPU, driver version, and PCIe topology:
 
-`RMDisableFeatureDisablement` is a registry key that exists **only inside the GSP firmware binary** — not in any public NVIDIA source tree, not in `nvrm_registry.h`, not in any driver fork. When set, it bypasses the GSP-side GeForce SKU feature gate and a cluster of firmware crash guards (`ebreak` traps) that would otherwise halt the GSP firmware when a consumer GPU touches professional-tier code paths. P2P setup is one of those paths.
-
-`EnableResizableBar=1` resizes BAR1 from 256 MB to the full VRAM — BAR1 is the P2P data aperture.
-
-Together, those two flags are sufficient on the tested RTX 5090 / GB202 system.
-They are not sufficient on the tested RTX 5060 Ti / GB206 system. Full
-reverse‑engineering write-up:
-[`docs/RMDISABLEFEATUREDISABLEMENT.md`](docs/RMDISABLEFEATUREDISABLEMENT.md).
-
-## RTX 5060 Ti / GB206
-
-Driver 610.43.03 contains explicit GB206 BAR1 P2P support, but physical RM/GSP
-reports its default PCIe read/write capability as `GPU_NOT_SUPPORTED`. Forcing
-only the capability bits can leave the driver on the legacy GM200 mailbox path,
-which fails with an invalid or unaligned remote write-mailbox address.
-
-The experimental GB206 configuration must also select BAR1 explicitly:
-The following parameters were tested together on NVIDIA driver 610.43.03:
+### 1. Minimal profile (2 keys) — RTX 5090 on driver `590.x` (whitelisted topology / PCIe switch)
 
 ```conf
-options nvidia NVreg_RegistryDwords="RMDisableFeatureDisablement=1;EnableResizableBar=1;ForceP2P=0x11;RMPcieP2PType=1;RMForceP2PType=1;RMForceStaticBar1=1"
+options nvidia NVreg_RegistryDwords="RMDisableFeatureDisablement=1;EnableResizableBar=1"
 ```
-
-- `ForceP2P=0x11` overrides the cached GB206 GSP read/write denial.
-- `RMPcieP2PType=1` selects `P2P_CONNECTIVITY_PCIE_BAR1`, causing the existing
-  GH100/Blackwell dispatcher to use `kbusCreateP2PMappingForBar1P2P_GH100`
-  instead of `kbusCreateP2PMappingForMailbox_GM200`.
-- `RMForceP2PType=1` pins connection selection to PCIe P2P.
-- `RMForceStaticBar1=1` forces the internal static BAR1 mapping required by
-  BAR1 is the GPU PCIe Base Address Register 1 aperture: a host-visible virtual
-  address window into GPU VRAM. P2P BAR1 mapping lets one GPU access the other
-  GPU’s framebuffer directly over PCIe. Without this selection, the driver can
-  fall back to a mailbox path, where small control messages are exchanged
-  through a remote write mailbox instead of mapping the peer framebuffer.
-  GB206 BAR1 P2P. This can exhaust BAR1; keep the rollback configuration.
-
-The repository keeps the default RTX 5090 profile in `modprobe.d/nvidia-p2p.conf`
-and the RTX 5060 profile in `modprobe.d/nvidia-p2p-rtx5060.conf`. The enable
-script installs only the selected profile as `/etc/modprobe.d/nvidia-p2p.conf`.
-The tested RTX 5060 pair must be headless: disconnect display cables and do not
-attach either card to a monitor. If either card is driving a display, the two
-GPUs are not mapped as peers and the CUDA tests will not validate P2P transfers.
-Note also that this is very experimental and has been tested only on the 610.43.03 
-Nvidia open source driver.
-
-Install, reboot, and verify with:
-
-```bash
-sudo ./scripts/enable-p2p.sh --rtx5060
-sudo reboot
-./scripts/verify-p2p.sh
-```
-
-Build the functional tests from NVIDIA’s [cuda-samples](https://github.com/NVIDIA/cuda-samples.git) project. 
-The verification uses `simpleIPC` and `simpleP2P`: `simpleIPC` checks CUDA inter-process communication
-and `simpleP2P` performs peer-access/data validation. Set `CUDA_SAMPLES_BUILD` if the samples are built elsewhere.
-
-See [`RTX5060.md`](RTX5060.md) for the investigation, success criteria, and
-rollback procedure. An `OK` result from `nvidia-smi topo -p2p` advertises a
-capability; a successful `simpleP2P` data-validation run is still required to
-prove that peer mapping and transfers work.
-
-## Quick start
 
 ```bash
 sudo ./scripts/enable-p2p.sh
 ./scripts/verify-p2p.sh
 ```
 
-`enable-p2p.sh` writes `modprobe.d/nvidia-p2p.conf` into `/etc/modprobe.d/`, kills anything holding `/dev/nvidia*`, and reloads the kernel module. `verify-p2p.sh` prints BAR1 size, `nvidia-smi topo -p2p`, and the `cudaDeviceCanAccessPeer` matrix.
+### 2. Force PCIe BAR1 profile (5 keys) — Driver `595.x+`, `CNS` chipsets, dual-socket (`NODE`/`SYS`), or ReBAR off
 
-To revert:
+Required when `nvidia-smi topo -p2p r` still reports **`CNS`** (`Chipset not supported`) with the 2-key profile — verified on 8× RTX 5090 running driver **`595.99.02`** across dual-socket `NODE` + `SYS` topologies (even with UEFI Resizable BAR disabled / 256 MiB BAR1; [Issue #6](https://github.com/kacper-daftcode/rtx-p2p/issues/6)):
+
+```conf
+options nvidia NVreg_RegistryDwords="RMDisableFeatureDisablement=1;EnableResizableBar=1;RMForceP2PType=1;RMPcieP2PType=1;ForceP2P=0x11"
+```
 
 ```bash
+sudo ./scripts/enable-p2p.sh --force
+./scripts/verify-p2p.sh
+```
+
+### 3. Static BAR1 profile (6 keys, experimental) — RTX 5060 Ti (`GB206`), RTX 5080 (`GB203`) with `GNS`/`CNS`, driver `610.x`
+
+Required when `nvidia-smi topo -p2p r` reports **`GNS`** (`GPU not supported`) or the driver falls back to the legacy mailbox path — verified on dual RTX 5060 Ti (`610.43.03`, passing `simpleIPC` and `simpleP2P`) and dual RTX 5080 ([PR #2](https://github.com/kacper-daftcode/rtx-p2p/pull/2), [`docs/RTX5060.md`](docs/RTX5060.md)):
+
+```conf
+options nvidia NVreg_RegistryDwords="RMDisableFeatureDisablement=1;EnableResizableBar=1;ForceP2P=0x11;RMPcieP2PType=1;RMForceP2PType=1;RMForceStaticBar1=1"
+```
+
+```bash
+# Recommended: install without live reload, rebuild initramfs if needed, and reboot headless
+sudo ./scripts/enable-p2p.sh --rtx5060 --no-reload --update-initramfs
+sudo reboot
+./scripts/verify-p2p.sh
+```
+
+> **Headless-at-boot note (`RMForceStaticBar1=1`):** On tested RTX 5060 Ti and RTX 5080 systems using the 6-key static-BAR1 profile, GPUs had to boot with display cables disconnected so peer mappings were established during driver init. One dual-RTX 5080 user confirmed displays could be reconnected *after* OS boot while keeping P2P active.
+
+### Safe install, verification & rollback
+
+```bash
+# Preview changes without touching /etc/modprobe.d or GPUs
+./scripts/enable-p2p.sh --force --dry-run
+
+# Verify loaded params, BAR1 sizes, nvidia-smi topo -p2p r/w, and cudaDeviceCanAccessPeer
+./scripts/verify-p2p.sh
+
+# Measure D2D peer bandwidth and validate transferred bytes (supports cupy or PyTorch)
+./scripts/p2p-bandwidth.py --verify
+
+# Revert to stock NVIDIA driver defaults
 sudo ./scripts/disable-p2p.sh
 ```
 
-## Prerequisites
+> **Warning:** Running `enable-p2p.sh` or `disable-p2p.sh` without `--no-reload` terminates every process holding `/dev/nvidia*` in order to reload kernel modules. Pass `--no-reload` (and `--update-initramfs` if your distro loads `nvidia` in initramfs) on systems with active workloads or display managers, then reboot.
 
-- NVIDIA proprietary or open-kernel driver, 590.x or later (tested on 590.48.01)
-- Consumer Blackwell GPU (tested on RTX 5090 / GB202)
-- For RTX 5060 Ti / GB206: cards must be headless and disconnected from displays; otherwise peer mappings are not established
-- Re-Size BAR enabled in motherboard UEFI / BIOS
-- On AMD systems, IOMMU in passthrough mode: add `amd_iommu=on iommu=pt` to the GRUB kernel command line
-- Multiple GPUs on the same host for P2P to be meaningful
+---
 
-## Repository layout
+## Driver Version Differences
 
+| Driver Branch | Recommended Profile | Notes |
+|---|---|---|
+| **`575.x` / `580.x`** | Untested (try `--minimal`, fall back to `--force`) | Not yet verified by maintainers; GSP firmware registry parsing may differ from `590.x+`. Reports welcome! |
+| **`590.x`** (tested: `590.48.01`) | `--minimal` (2 keys) on whitelisted RTX 5090; `--force` (5 keys) if `CNS` | On whitelisted RTX 5090 topologies, 2 keys suffice. Consumer chipsets (e.g., AMD B850 `PHB` in [Issue #5](https://github.com/kacper-daftcode/rtx-p2p/issues/5)) can still return `CNS` without the force keys. |
+| **`595.x`** (tested: `595.99.02`) | **`--force` (5 keys)** | Documented 2-key drop-in returned `CNS` on all 56 pairs of an 8× RTX 5090 dual-socket server; adding `RMForceP2PType=1;RMPcieP2PType=1;ForceP2P=0x11` enabled all 56 pairs (`OK`, 112.5 GB/s intra-NUMA / 112.4 GB/s cross-NUMA vs ~21–22 GB/s host-staged), even with ReBAR disabled in UEFI ([Issue #6](https://github.com/kacper-daftcode/rtx-p2p/issues/6)). |
+| **`610.x`** (tested: `610.43.03`) | **`--rtx5060` (6 keys)** on `GB206` | Tested on dual RTX 5060 Ti (`10de:2d04`) open-kernel driver; passes `simpleIPC` and `simpleP2P` ([PR #2](https://github.com/kacper-daftcode/rtx-p2p/pull/2)). |
+
+All keys are passed as a single semicolon-separated string to `NVreg_RegistryDwords`:
+
+```conf
+options nvidia NVreg_RegistryDwords="Key1=Val1;Key2=Val2;..."
 ```
-modprobe.d/     Default RTX 5090 and separate RTX 5060 modprobe profiles
-scripts/        enable / disable / verify helpers, cupy peer-bandwidth probe
-docs/           GSP firmware reverse-engineering notes
+
+Verify the kernel module actually parsed your string after reload/reboot:
+
+```bash
+grep -iE 'Registry|ResizableBar' /proc/driver/nvidia/params
+nvidia-smi topo -p2p r
+nvidia-smi topo -p2p w
 ```
 
-## How this was found
+An `OK` in `nvidia-smi topo -p2p r/w` only proves capability reporting — always also verify `cudaDeviceCanAccessPeer` (`./scripts/verify-p2p.sh`) and real data transfer (`./scripts/p2p-bandwidth.py --verify` or CUDA `simpleP2P`).
 
-Ghidra + Capstone RISC-V reverse engineering of the GSP firmware (`gsp_elf_9.bin`, extracted from driver 590.48.01). The GSP runs a RISC-V 64 core inside the GPU and parses `NVreg_RegistryDwords` via a giant registry parser function (`FUN_0101d664`, ~12 KB of code, ~850 keys). Cross-referencing the keys with feature-gate checks and `ebreak` trap sites identified `RMDisableFeatureDisablement` as the single flag that bypasses the SKU gate *and* the init-time crash guards.
+---
 
-See [`docs/RMDISABLEFEATUREDISABLEMENT.md`](docs/RMDISABLEFEATUREDISABLEMENT.md), [`docs/IS_GEFORCE.md`](docs/IS_GEFORCE.md), and [`docs/REGISTRY_KEYS.md`](docs/REGISTRY_KEYS.md).
+## Hardware & Driver Compatibility Matrix
 
-## Related registry keys
+### Blackwell GeForce RTX 50-Series (`SM120`)
 
-| Key | Effect |
-|---|---|
-| `RMForceP2PType=1` | Force PCIe P2P path (skip NVLink/C2C detection) |
-| `RMPcieP2PType=1` | Select the static-BAR1 PCIe P2P path |
-| `ForceP2P=0x11` | Force P2P capability recognition (read/write bits); does not select the mapping path |
-| `RMForceStaticBar1=1` | Avoid mailbox fallback and force static BAR1 peer mapping (address-space exhaustion risk) |
-| `NvLinkPeerThroughL2=1` | Route peer traffic through local L2 (undocumented, untested) |
-| `RmEnableLocalizedMemory=1` | NUMA-aware peer memory (undocumented, untested) |
-| `RmCeExposeAllLce=1` | Expose all copy engines to user space |
+| GPU | Die | Status | Confirmed Driver(s) | Profile Needed | Notes & Source |
+|---|---|---|---|---|---|
+| **RTX 5090** | `GB202` | **Verified** | `590.48.01`, `595.99.02` | `--minimal` (`590.x` whitelisted) / `--force` (`595.x`, `NODE`/`SYS`, ReBAR off) | 8× RTX 5090 dual-socket confirmed at ~112.5 GB/s D2D ([Issue #6](https://github.com/kacper-daftcode/rtx-p2p/issues/6)) |
+| **RTX 5080** | `GB203` | **Community-confirmed** | `590.48.01` (`CNS` w/ 2 keys), newer driver w/ 6 keys | `--force` or `--rtx5060` (6 keys) | 2-key profile gave `CNS` on B850 ([Issue #5](https://github.com/kacper-daftcode/rtx-p2p/issues/5)); 6-key headless-at-boot profile confirmed working on dual 5080 ([PR #2](https://github.com/kacper-daftcode/rtx-p2p/pull/2)) |
+| **RTX 5060 Ti** | `GB206` | **Community-confirmed** | `610.43.03` (open) | `--rtx5060` (6 keys, headless) | `10de:2d04` on Ryzen 7 3800XT (`PHB`); passes `simpleIPC` & `simpleP2P` ([PR #2](https://github.com/kacper-daftcode/rtx-p2p/pull/2)) |
+| **RTX 5070 Ti** | `GB203` | **Untested** | — | Likely `--force` or `--rtx5060` | Same `GB203` die family as RTX 5080; community test reports welcome |
+| **RTX 5070** | `GB205` | **Untested** | — | Try `--force`, then `--rtx5060` | Community test reports welcome |
+| **RTX 5060** | `GB206` | **Untested** | — | Likely `--rtx5060` | Same `GB206` die family as RTX 5060 Ti; community test reports welcome |
 
-The first three force-path keys are redundant on the tested RTX 5090 / GB202
-configuration. They and `RMForceStaticBar1=1` are required by the experimental
-RTX 5060 Ti / GB206 path described above: `ForceP2P` overrides the cached
-capability denial, `RMPcieP2PType` prevents mailbox fallback, and static BAR1
-provides the peer aperture. The final three keys are speculative and documented in [`docs/REGISTRY_KEYS.md`](docs/REGISTRY_KEYS.md)
-for reference.
+### Older Architectures
+
+| GPU | Architecture | Status | Notes |
+|---|---|---|---|
+| **RTX 4090 / 40-series** | Ada Lovelace (`AD102` / `SM89`) | **Untested / Not supported here** | Different GSP firmware image & kernel RM HAL path; use patched `open-gpu-kernel-modules` forks (see [FAQ](#faq)). |
+
+### Platform & BIOS Requirements
+
+- **Multiple GPUs on the same host** (open-kernel or proprietary NVIDIA driver).
+- **Resizable BAR (ReBAR) & Above 4G Decoding:** Strongly recommended in motherboard UEFI/BIOS so BAR1 expands to full VRAM. Note that on driver `595.99.02` with `--force`, small-BAR1 windowing (256 MiB BAR1, ReBAR off) still achieved full P2P bandwidth on 8× RTX 5090.
+- **IOMMU:** On AMD systems, set `amd_iommu=on iommu=pt` in GRUB (`intel_iommu=on iommu=pt` on Intel, or disable IOMMU in BIOS if not needed for VFIO). Strict IOMMU translation without `iommu=pt` commonly breaks or stalls direct PCIe P2P DMA.
+- **PCIe Topology (`PIX`/`PXB` vs `PHB`/`NODE`/`SYS`):**
+  - GPUs behind a PCIe switch (`PIX`/`PXB`) achieve lowest latency and rarely need chipset overrides.
+  - GPUs traversing a CPU root complex (`PHB`/`NODE`) or dual-socket interconnect (`SYS`) often need `--force` (to override `CNS`), PCIe ACS disabled, and `NCCL_P2P_LEVEL=SYS` for NCCL collectives.
+
+Have a hardware/driver test result to share? Open an issue with the output of `./scripts/verify-p2p.sh` and `./scripts/p2p-bandwidth.py --verify`.
+
+---
+
+## Troubleshooting (NCCL / All-Reduce / ACS / IOMMU)
+
+### 1. Decoding `nvidia-smi topo -p2p r` / `w`
+
+| Code | Meaning | Fix |
+|---|---|---|
+| **`OK`** | P2P capability enabled | Run `./scripts/verify-p2p.sh` and `./scripts/p2p-bandwidth.py --verify` to confirm real transfers. |
+| **`CNS`** | Chipset not supported | Re-apply with `sudo ./scripts/enable-p2p.sh --force` (adds `RMForceP2PType=1;RMPcieP2PType=1;ForceP2P=0x11`). Also check `iommu=pt` and PCIe ACS. |
+| **`GNS`** | GPU not supported | Re-apply with `sudo ./scripts/enable-p2p.sh --rtx5060 --no-reload --update-initramfs` and reboot headless (adds `RMForceStaticBar1=1`). |
+| **`TNS`** | Topology not supported | Check PCIe ACS in BIOS/Linux, IOMMU passthrough (`iommu=pt`), and `--force`. |
+| **`NS`** | Not supported | Normal for **atomics** (`nvidia-smi topo -p2p a`) on consumer PCIe; for read/write, check `/proc/driver/nvidia/params` to confirm `RegistryDwords` loaded. |
+
+### 2. NCCL & All-Reduce hangs, errors, or falls back to SHM/host
+
+Even after `nvidia-smi topo -p2p r/w` reports `OK` and `cudaDeviceCanAccessPeer` returns `YES`, NCCL or inference frameworks can still fail or avoid P2P unless configured for consumer PCIe topologies:
+
+1. **Set `NCCL_P2P_LEVEL` to match your `nvidia-smi topo -m` link type:**
+   By default, NCCL may avoid PCIe P2P across host bridges (`PHB`), NUMA nodes (`NODE`), or sockets (`SYS`). Explicitly allow it and enable debug logs to verify the chosen transport:
+
+   ```bash
+   export NCCL_DEBUG=INFO
+   export NCCL_P2P_DISABLE=0
+   export NCCL_P2P_LEVEL=SYS        # or PHB / NODE / PXB to match nvidia-smi topo -m
+   export NCCL_IB_DISABLE=1         # disable InfiniBand/RoCE probe if not using an RDMA fabric
+   ```
+
+   Look for `Channel ... : ... -> ... via P2P/IPC` (or `P2P/CUMEM`) in the `NCCL_DEBUG=INFO` output. If it says `via SHM`, NCCL is staging through host RAM.
+
+2. **vLLM `CustomAllReduce` hangs or crashes:**
+   vLLM's custom all-reduce kernel uses CUDA IPC and direct P2P writes that can hang on consumer root complexes or when PCIe atomics (`nvidia-smi topo -p2p a`) are `NS`. Disable custom all-reduce so vLLM uses NCCL P2P all-reduce instead:
+
+   ```bash
+   vllm serve <model> --tensor-parallel-size <N> --disable-custom-all-reduce
+   ```
+
+3. **Disable PCIe ACS (Access Control Services):**
+   When ACS is enabled on PCIe root ports or switches, peer-to-peer TLPs are redirected upstream to the CPU root complex, causing hangs, IOMMU faults, or severe bandwidth collapse.
+   - First check BIOS/UEFI for **PCIe ACS Enable** and set it to **Disabled**.
+   - Check in Linux: `lspci -vvv | grep -i -E '^[0-9a-f]{2}:|ACSCtl'` — `SrcValid+` / `ReqRedir+` / `CmpltRedir+` indicate ACS is active on a bridge.
+
+4. **Ensure IOMMU is in passthrough mode (or disabled):**
+   Check `cat /proc/cmdline`:
+   - AMD: `amd_iommu=on iommu=pt`
+   - Intel: `intel_iommu=on iommu=pt`
+
+5. **`nvidia_peermem` is NOT required:**
+   GPU-to-GPU PCIe P2P uses CUDA peer access (`cudaDeviceEnablePeerAccess`) over BAR1. `nvidia_peermem` is only for GPUDirect RDMA with InfiniBand/RoCE NICs — leaving it unloaded will not prevent GPU-to-GPU P2P.
+
+6. **Settings disappeared after reboot:**
+   Some distributions bundle `nvidia.ko` inside the initramfs, so `/etc/modprobe.d/nvidia-p2p.conf` is not read at early boot until initramfs is rebuilt. Run:
+
+   ```bash
+   sudo ./scripts/enable-p2p.sh --profile <minimal|force|rtx5060> --no-reload --update-initramfs
+   ```
+
+---
+
+## FAQ
+
+### Does a similar tweak work for the RTX 4090 (Ada Lovelace / `AD102`)?
+
+**Not tested or confirmed here.** All firmware reverse engineering in this repository targets the **Blackwell (`GB20x`)** GSP firmware image (`gsp_elf_9.bin`). Ada Lovelace (`AD102` / RTX 4090) uses a separate GSP firmware branch and a different open-kernel RM HAL path where BAR1 P2P enablement has historically been gated in the kernel module itself.
+
+- **Proven solution for RTX 4090 today:** patched `open-gpu-kernel-modules` forks such as [tinygrad/open-gpu-kernel-modules](https://github.com/tinygrad/open-gpu-kernel-modules) or [aikitoria/open-gpu-kernel-modules](https://github.com/aikitoria/open-gpu-kernel-modules).
+- **Want to experiment?** Because `rtx-p2p` only writes a reversible modprobe drop-in, RTX 4090 owners on `590.x`/`595.x+` drivers can safely test `--force` or `--rtx5060` and roll back with `disable-p2p.sh`. If anyone verifies results (working or not) on an RTX 4090, please share `./scripts/verify-p2p.sh` output in [Issue #3](https://github.com/kacper-daftcode/rtx-p2p/issues/3)!
+
+### Why does `nvidia-smi topo -p2p a` (atomics) still show `NS`?
+
+PCIe atomic operations require hardware support along the entire PCIe path (root complex and any intermediate switches). Most consumer motherboards do not support PCIe atomics, so `NS` is expected and does **not** affect CUDA `cudaMemcpyPeer`, PyTorch D2D copies, or NCCL P2P all-reduce.
+
+---
+
+## Why It Works & Firmware Notes
+
+`RMDisableFeatureDisablement` is an undocumented registry key that exists **only inside the GSP firmware binary** — not in `nvrm_registry.h` or `open-gpu-kernel-modules`. When set, it:
+
+1. Bypasses the GSP feature-gate function (`FUN_01418060`) on consumer GeForce SKUs.
+2. Disables nine `ebreak` firmware crash guards, including the peer-mapping guard (`0x0156fe12`) and an HSHUB MMIO write guard (`0x01a39e12`).
+
+Discovered via Ghidra + Capstone RISC-V 64 reverse engineering of `gsp_elf_9.bin` (driver `590.48.01`). Full technical write-ups:
+
+- [`docs/RMDISABLEFEATUREDISABLEMENT.md`](docs/RMDISABLEFEATUREDISABLEMENT.md) — feature gate, 13 call sites, and nine `ebreak` guards
+- [`docs/IS_GEFORCE.md`](docs/IS_GEFORCE.md) — `is_geforce` platform detection pipeline
+- [`docs/REGISTRY_KEYS.md`](docs/REGISTRY_KEYS.md) — full registry key reference (core, force-path, and speculative keys)
+- [`docs/RTX5060.md`](docs/RTX5060.md) — `GB206` / RTX 5060 Ti & `GB203` / RTX 5080 static-BAR1 investigation
+
+## Repository Layout
+
+```text
+modprobe.d/
+  nvidia-p2p.conf          Minimal 2-key profile (RTX 5090 / 590.x whitelisted)
+  nvidia-p2p-force.conf    5-key force PCIe BAR1 profile (595.x+, CNS, dual-socket, ReBAR off)
+  nvidia-p2p-rtx5060.conf  6-key static-BAR1 profile (RTX 5060 Ti / GB206, RTX 5080 headless)
+scripts/
+  enable-p2p.sh            Install profile (supports --force, --rtx5060, --no-reload, --dry-run)
+  disable-p2p.sh           Remove drop-in and restore stock defaults
+  verify-p2p.sh            Inspect params, BAR1, topology, P2P r/w/a, cudaDeviceCanAccessPeer
+  p2p-bandwidth.py         D2D peer bandwidth & data-integrity probe (cupy or PyTorch)
+docs/                      GSP firmware reverse-engineering & hardware investigation notes
+```
+
+## Related Projects
+
+Part of the [**Blackwells Matter**](https://blackwellsmatter.com) consumer Blackwell research ecosystem:
+
+- [**blackwellsmatter.com**](https://blackwellsmatter.com) — research, benchmarks, and tooling for unlocking consumer Blackwell (`SM120`) GPUs
+- [**cubit**](https://github.com/kacper-daftcode/cubit) — open-source SM120 (Blackwell) SASS assembler for encoding, scheduling, and assembling GPU machine code (including tensor-core instructions)
+- [**blackwell-isa**](https://github.com/kacper-daftcode/blackwell-isa) — reverse-engineered instruction set architecture database for NVIDIA SM120 (Blackwell) GPUs
+- [**mercury**](https://github.com/kacper-daftcode/mercury) — `LD_PRELOAD` tool unlocking `ptxas`'s 949 internal scheduling knobs
 
 ## License
 
@@ -143,4 +252,4 @@ MIT. See [`LICENSE`](LICENSE).
 
 ## Disclaimer
 
-Educational reverse-engineering research. No NVIDIA source, firmware, or binary is redistributed here — only observations about its behaviour. Use on hardware you own. Flipping undocumented firmware flags can destabilise the GPU; there is no warranty of any kind.
+Educational reverse-engineering research. No NVIDIA source, firmware, or binary is redistributed here — only observations about its behavior. Use on hardware you own. Flipping undocumented firmware flags can destabilize the GPU; there is no warranty of any kind.
