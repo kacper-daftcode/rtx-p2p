@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# enable-p2p.sh — install modprobe drop-in and reload the NVIDIA driver.
+# enable-p2p.sh — install a P2P modprobe profile and reload the NVIDIA driver.
 #
 # WARNING: this kills every process holding /dev/nvidia*. Do not run while
 # workloads you care about are using the GPU.
@@ -11,16 +11,31 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
+PROFILE="rtx5090"
+if [[ ${1:-} == "--rtx5060" ]]; then
+    PROFILE="rtx5060"
+elif [[ ${1:-} == "--help" || ${1:-} == "-h" ]]; then
+    echo "Usage: sudo ./scripts/enable-p2p.sh [--rtx5060]"
+    exit 0
+elif (( $# > 0 )); then
+    echo "error: unknown option: $1" >&2
+    exit 2
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-
-SRC="${REPO_ROOT}/modprobe.d/nvidia-p2p.conf"
 DST="/etc/modprobe.d/nvidia-p2p.conf"
-
+if [[ ${PROFILE} == "rtx5060" ]]; then
+    SRC="${REPO_ROOT}/modprobe.d/nvidia-p2p-rtx5060.conf"
+else
+    SRC="${REPO_ROOT}/modprobe.d/nvidia-p2p.conf"
+fi
 if [[ ! -f "${SRC}" ]]; then
     echo "error: ${SRC} not found" >&2
     exit 1
 fi
+
+
 
 echo "[1/4] installing ${DST}"
 install -m 0644 "${SRC}" "${DST}"
