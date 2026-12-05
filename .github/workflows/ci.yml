@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check bash syntax
+        run: bash -n scripts/*.sh
+
+      - name: Run shellcheck
+        run: shellcheck -S warning scripts/*.sh
+
+      - name: Check Python syntax
+        run: python3 -m py_compile scripts/p2p-bandwidth.py
+
+      - name: Validate modprobe profiles
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          profiles = sorted(pathlib.Path("modprobe.d").glob("*.conf"))
+          assert profiles, "no modprobe.d/*.conf files found"
+          pattern = re.compile(r'^options\s+nvidia\s+NVreg_RegistryDwords="([^"]+)"\s*$')
+
+          for path in profiles:
+              option_lines = [
+                  line.strip()
+                  for line in path.read_text(encoding="utf-8").splitlines()
+                  if line.strip() and not line.strip().startswith("#")
+              ]
+              assert len(option_lines) == 1, f"{path}: expected 1 options line, got {len(option_lines)}"
+              m = pattern.match(option_lines[0])
+              assert m, f"{path}: invalid options syntax: {option_lines[0]}"
+              dwords = m.group(1)
+              assert "RMDisableFeatureDisablement=1" in dwords.split(";"), (
+                  f"{path}: missing RMDisableFeatureDisablement=1"
+              )
+              print(f"OK: {path} -> {dwords}")
+          PY
+
+      - name: Verify internal Markdown links
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          link_re = re.compile(r'\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)')
+          md_files = [pathlib.Path("README.md"), *sorted(pathlib.Path("docs").glob("*.md"))]
+          errors = []
+          for md in md_files:
+              text = md.read_text(encoding="utf-8")
+              for target in link_re.findall(text):
+                  if target.startswith(("http://", "https://", "mailto:")):
+                      continue
+                  resolved = (md.parent / target).resolve()
+                  if not resolved.exists():
+                      errors.append(f"{md}: broken link -> {target}")
+          assert not errors, "\n".join(errors)
+          print(f"OK: verified links across {len(md_files)} markdown files")
+          PY
+
+      - name: Smoke-test CLI flags (non-root, dry-run)
+        run: |
+          ./scripts/enable-p2p.sh --help >/dev/null
+          ./scripts/enable-p2p.sh --dry-run >/dev/null
+          ./scripts/enable-p2p.sh --force --dry-run >/dev/null
+          ./scripts/enable-p2p.sh --rtx5060 --no-reload --update-initramfs --dry-run >/dev/null
+          ./scripts/enable-p2p.sh --profile force --dry-run >/dev/null
+          ./scripts/disable-p2p.sh --help >/dev/null
+          ./scripts/disable-p2p.sh --dry-run >/dev/null
+          ./scripts/disable-p2p.sh --no-reload --update-initramfs --dry-run >/dev/null
+          ./scripts/verify-p2p.sh --help >/dev/null
+          python3 scripts/p2p-bandwidth.py --help >/dev/null
+          # Conflicting profiles should exit non-zero
+          if ./scripts/enable-p2p.sh --force --rtx5060 --dry-run >/dev/null 2>&1; then
+            echo "expected conflicting profile flags to fail" >&2
+            exit 1
+          fi
+          echo "OK: all CLI smoke tests passed"
