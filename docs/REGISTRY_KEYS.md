@@ -25,7 +25,7 @@ common scenarios:
    On 8× RTX 5090 running driver `595.99.02` across `NODE` and `SYS` links
    (no PCIe switches), the 2-key drop-in reported `CNS` for all 56 pairs;
    adding `RMForceP2PType=1;RMPcieP2PType=1;ForceP2P=0x11` enabled all 56
-   pairs (`OK`, ~112.5 GB/s D2D) ([Issue #6](https://github.com/kacper-daftcode/rtx-p2p/issues/6)).
+   pairs (`OK`, PCIe Gen5 x16 wire rate: ~56.5 GB/s uni / ~112.5 GB/s bidi or 2× copy aggregate) ([Issue #6](https://github.com/kacper-daftcode/rtx-p2p/issues/6)).
 2. **RTX 5060 Ti / GB206 (`GNS`) and RTX 5080 / GB203 (`CNS`/`GNS`):**
    Adding `RMForceStaticBar1=1` alongside the three force keys bypasses the
    cached `GPU_NOT_SUPPORTED` status and prevents fallback to the legacy

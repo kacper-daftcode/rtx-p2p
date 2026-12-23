@@ -10,7 +10,7 @@ Instead of rebuilding patched `open-gpu-kernel-modules` forks on every kernel or
 
 - **Zero driver / kernel patches** — works with stock NVIDIA open-kernel or proprietary drivers
 - **Reversible** — remove one file in `/etc/modprobe.d/` to return to stock behavior
-- **Verified up to 8× RTX 5090** — ~112.5 GB/s D2D peer bandwidth vs ~21 GB/s host-staged (~5.4×)
+- **Verified up to 8× RTX 5090** — PCIe Gen5 x16 wire-rate D2D peer transfers (~56.5 GB/s unidirectional via `p2p-bandwidth.py` vs ~21–28 GB/s host-staged, ~2.0–2.7× uni; ~111–112.5 GB/s bidirectional / 2× copy aggregate reported in [Issue #6](https://github.com/kacper-daftcode/rtx-p2p/issues/6))
 
 ## Quick Start
 
@@ -83,7 +83,7 @@ sudo ./scripts/disable-p2p.sh
 |---|---|---|
 | **`575.x` / `580.x`** | Untested (try `--minimal`, fall back to `--force`) | Not yet verified by maintainers; GSP firmware registry parsing may differ from `590.x+`. Reports welcome! |
 | **`590.x`** (tested: `590.48.01`) | `--minimal` (2 keys) on whitelisted RTX 5090; `--force` (5 keys) if `CNS` | On whitelisted RTX 5090 topologies, 2 keys suffice. Consumer chipsets (e.g., AMD B850 `PHB` in [Issue #5](https://github.com/kacper-daftcode/rtx-p2p/issues/5)) can still return `CNS` without the force keys. |
-| **`595.x`** (tested: `595.99.02`) | **`--force` (5 keys)** | Documented 2-key drop-in returned `CNS` on all 56 pairs of an 8× RTX 5090 dual-socket server; adding `RMForceP2PType=1;RMPcieP2PType=1;ForceP2P=0x11` enabled all 56 pairs (`OK`, 112.5 GB/s intra-NUMA / 112.4 GB/s cross-NUMA vs ~21–22 GB/s host-staged), even with ReBAR disabled in UEFI ([Issue #6](https://github.com/kacper-daftcode/rtx-p2p/issues/6)). |
+| **`595.x`** (tested: `595.99.02`) | **`--force` (5 keys)** | Documented 2-key drop-in returned `CNS` on all 56 pairs of an 8× RTX 5090 dual-socket server; adding `RMForceP2PType=1;RMPcieP2PType=1;ForceP2P=0x11` enabled all 56 pairs (`OK`, PCIe Gen5 x16 wire rate: ~56.5 GB/s unidirectional in `p2p-bandwidth.py`; [Issue #6](https://github.com/kacper-daftcode/rtx-p2p/issues/6) reported 112.5 / 112.4 GB/s bidirectional / 2× copy aggregate vs ~21–22 GB/s host-staged), even with ReBAR disabled in UEFI. |
 | **`610.x`** (tested: `610.43.03`) | **`--rtx5060` (6 keys)** on `GB206` | Tested on dual RTX 5060 Ti (`10de:2d04`) open-kernel driver; passes `simpleIPC` and `simpleP2P` ([PR #2](https://github.com/kacper-daftcode/rtx-p2p/pull/2)). |
 
 All keys are passed as a single semicolon-separated string to `NVreg_RegistryDwords`:
@@ -110,7 +110,7 @@ An `OK` in `nvidia-smi topo -p2p r/w` only proves capability reporting — alway
 
 | GPU | Die | Status | Confirmed Driver(s) | Profile Needed | Notes & Source |
 |---|---|---|---|---|---|
-| **RTX 5090** | `GB202` | **Verified** | `590.48.01`, `595.99.02` | `--minimal` (`590.x` whitelisted) / `--force` (`595.x`, `NODE`/`SYS`, ReBAR off) | 8× RTX 5090 dual-socket confirmed at ~112.5 GB/s D2D ([Issue #6](https://github.com/kacper-daftcode/rtx-p2p/issues/6)) |
+| **RTX 5090** | `GB202` | **Verified** | `590.48.01`, `595.99.02` | `--minimal` (`590.x` whitelisted) / `--force` (`595.x`, `NODE`/`SYS`, ReBAR off) | 8× RTX 5090 dual-socket confirmed at PCIe Gen5 x16 wire rate (~56.5 GB/s uni; ~112.5 GB/s bidi / 2× copy aggregate in [Issue #6](https://github.com/kacper-daftcode/rtx-p2p/issues/6)) |
 | **RTX 5080** | `GB203` | **Community-confirmed** | `590.48.01` (`CNS` w/ 2 keys), newer driver w/ 6 keys | `--force` or `--rtx5060` (6 keys) | 2-key profile gave `CNS` on B850 ([Issue #5](https://github.com/kacper-daftcode/rtx-p2p/issues/5)); 6-key headless-at-boot profile confirmed working on dual 5080 ([PR #2](https://github.com/kacper-daftcode/rtx-p2p/pull/2)) |
 | **RTX 5060 Ti** | `GB206` | **Community-confirmed** | `610.43.03` (open) | `--rtx5060` (6 keys, headless) | `10de:2d04` on Ryzen 7 3800XT (`PHB`); passes `simpleIPC` & `simpleP2P` ([PR #2](https://github.com/kacper-daftcode/rtx-p2p/pull/2)) |
 | **RTX 5070 Ti** | `GB203` | **Untested** | — | Likely `--force` or `--rtx5060` | Same `GB203` die family as RTX 5080; community test reports welcome |
