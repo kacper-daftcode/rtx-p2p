@@ -40,9 +40,9 @@ sudo ./scripts/enable-p2p.sh --force
 ./scripts/verify-p2p.sh
 ```
 
-### 3. Static BAR1 profile (6 keys, experimental) — RTX 5060 Ti (`GB206`), RTX 5080 (`GB203`) with `GNS`/`CNS`, driver `610.x`
+### 3. Static BAR1 profile (6 keys, experimental) — RTX 5060 Ti (`GB206`), RTX 5080 (`GB203`) with `GNS`/`CNS`, driver `595.x` / `610.x`
 
-Required when `nvidia-smi topo -p2p r` reports **`GNS`** (`GPU not supported`) or the driver falls back to the legacy mailbox path — verified on dual RTX 5060 Ti (`610.43.03`, passing `simpleIPC` and `simpleP2P`) and dual RTX 5080 ([PR #2](https://github.com/kacper-daftcode/rtx-p2p/pull/2), [`docs/RTX5060.md`](docs/RTX5060.md)):
+Required when `nvidia-smi topo -p2p r` reports **`GNS`** (`GPU not supported`) or the driver falls back to the legacy mailbox path — verified on dual RTX 5060 Ti (`595.91.07` and `610.43.03`, passing `simpleIPC`, `simpleP2P`, and direct BAR1 UVA verification) and dual RTX 5080 ([PR #2](https://github.com/kacper-daftcode/rtx-p2p/pull/2), [`docs/RTX5060.md`](docs/RTX5060.md)):
 
 ```conf
 options nvidia NVreg_RegistryDwords="RMDisableFeatureDisablement=1;EnableResizableBar=1;ForceP2P=0x11;RMPcieP2PType=1;RMForceP2PType=1;RMForceStaticBar1=1"
@@ -83,7 +83,7 @@ sudo ./scripts/disable-p2p.sh
 |---|---|---|
 | **`575.x` / `580.x`** | Untested (try `--minimal`, fall back to `--force`) | Not yet verified by maintainers; GSP firmware registry parsing may differ from `590.x+`. Reports welcome! |
 | **`590.x`** (tested: `590.48.01`) | `--minimal` (2 keys) on whitelisted RTX 5090; `--force` (5 keys) if `CNS` | On whitelisted RTX 5090 topologies, 2 keys suffice. Consumer chipsets (e.g., AMD B850 `PHB` in [Issue #5](https://github.com/kacper-daftcode/rtx-p2p/issues/5)) can still return `CNS` without the force keys. |
-| **`595.x`** (tested: `595.99.02`) | **`--force` (5 keys)** | Documented 2-key drop-in returned `CNS` on all 56 pairs of an 8× RTX 5090 dual-socket server; adding `RMForceP2PType=1;RMPcieP2PType=1;ForceP2P=0x11` enabled all 56 pairs (`OK`, PCIe Gen5 x16 wire rate: ~56.5 GB/s unidirectional in `p2p-bandwidth.py`; [Issue #6](https://github.com/kacper-daftcode/rtx-p2p/issues/6) reported 112.5 / 112.4 GB/s bidirectional / 2× copy aggregate vs ~21–22 GB/s host-staged), even with ReBAR disabled in UEFI. |
+| **`595.x`** (tested: `595.91.07`, `595.99.02`) | **`--force` (5 keys)** on `GB202`; **`--rtx5060` (6 keys)** on `GB206` | On 8× RTX 5090 (`595.99.02`), the 2-key drop-in returned `CNS` on all 56 pairs; `--force` enabled all 56 pairs (`OK`, PCIe Gen5 x16 wire rate: ~56.5 GB/s uni / ~112.5 GB/s bidi in [Issue #6](https://github.com/kacper-daftcode/rtx-p2p/issues/6)), even with ReBAR disabled. On dual RTX 5060 Ti (`595.91.07`, open-kernel, Zen 3 X570 `PHB` Gen4 x8/x8), `--rtx5060` enabled direct BAR1 P2P at Gen4 x8 wire rate (14.32 GB/s uni DMA, 18.28 GB/s bidi DMA, 1.14 µs one-way RTT, `bad=0`, `0` NVRM/Xid errors; see [`docs/RTX5060.md`](docs/RTX5060.md)). |
 | **`610.x`** (tested: `610.43.03`) | **`--rtx5060` (6 keys)** on `GB206` | Tested on dual RTX 5060 Ti (`10de:2d04`) open-kernel driver; passes `simpleIPC` and `simpleP2P` ([PR #2](https://github.com/kacper-daftcode/rtx-p2p/pull/2)). |
 
 All keys are passed as a single semicolon-separated string to `NVreg_RegistryDwords`:
@@ -112,7 +112,7 @@ An `OK` in `nvidia-smi topo -p2p r/w` only proves capability reporting — alway
 |---|---|---|---|---|---|
 | **RTX 5090** | `GB202` | **Verified** | `590.48.01`, `595.99.02` | `--minimal` (`590.x` whitelisted) / `--force` (`595.x`, `NODE`/`SYS`, ReBAR off) | 8× RTX 5090 dual-socket confirmed at PCIe Gen5 x16 wire rate (~56.5 GB/s uni; ~112.5 GB/s bidi / 2× copy aggregate in [Issue #6](https://github.com/kacper-daftcode/rtx-p2p/issues/6)) |
 | **RTX 5080** | `GB203` | **Community-confirmed** | `590.48.01` (`CNS` w/ 2 keys), newer driver w/ 6 keys | `--force` or `--rtx5060` (6 keys) | 2-key profile gave `CNS` on B850 ([Issue #5](https://github.com/kacper-daftcode/rtx-p2p/issues/5)); 6-key headless-at-boot profile confirmed working on dual 5080 ([PR #2](https://github.com/kacper-daftcode/rtx-p2p/pull/2)) |
-| **RTX 5060 Ti** | `GB206` | **Community-confirmed** | `610.43.03` (open) | `--rtx5060` (6 keys, headless) | `10de:2d04` on Ryzen 7 3800XT (`PHB`); passes `simpleIPC` & `simpleP2P` ([PR #2](https://github.com/kacper-daftcode/rtx-p2p/pull/2)) |
+| **RTX 5060 Ti** | `GB206` | **Community-confirmed** | `595.91.07` (open), `610.43.03` (open) | `--rtx5060` (6 keys, headless) | `10de:2d04`: confirmed on Ryzen 7 3800XT (`610.43.03`, `simpleIPC` & `simpleP2P`, [PR #2](https://github.com/kacper-daftcode/rtx-p2p/pull/2)) and Ryzen 9 5900XT / X570 (`595.91.07`, Gen4 x8/x8 `PHB`: 14.32 GB/s uni / 18.28 GB/s bidi DMA, 13.20 / 17.4–18.5 GB/s UVA BAR1, 2.28 µs RTT, `bad=0`; [`docs/RTX5060.md`](docs/RTX5060.md)) |
 | **RTX 5070 Ti** | `GB203` | **Untested** | — | Likely `--force` or `--rtx5060` | Same `GB203` die family as RTX 5080; community test reports welcome |
 | **RTX 5070** | `GB205` | **Untested** | — | Try `--force`, then `--rtx5060` | Community test reports welcome |
 | **RTX 5060** | `GB206` | **Untested** | — | Likely `--rtx5060` | Same `GB206` die family as RTX 5060 Ti; community test reports welcome |
